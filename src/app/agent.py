@@ -71,7 +71,22 @@ async def mcp_tools():
     The token comes from Ctx (task 9: add `token` to Ctx, /agent fills it from the Authorization header). The model never sees it.
     """
     url = os.getenv("MCP_URL", "http://localhost:9000/mcp")
-    client = MultiServerMCPClient({"tasks": {"url": url, "transport": "streamable_http"}})  # TODO(task 9): tool_interceptors=[...]
+
+    async def _auth_interceptor(request, handler):
+        # request.runtime is the LangGraph Runtime; .context is our Ctx
+        runtime = request.runtime
+        token = ""
+        if runtime is not None:
+            ctx = getattr(runtime, "context", None)
+            if ctx is not None:
+                token = getattr(ctx, "token", "") or ""
+        headers = dict(request.headers or {})
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        return await handler(request.override(headers=headers))
+
+    client = MultiServerMCPClient({"tasks": {"url": url, "transport": "streamable_http"}},
+                                  tool_interceptors=[_auth_interceptor])
     for attempt in range(15):
         try:
             return await client.get_tools()

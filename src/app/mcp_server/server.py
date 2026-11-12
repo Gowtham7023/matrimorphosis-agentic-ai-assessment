@@ -31,8 +31,150 @@ from app.users import UserStore  # noqa: F401
 mcp = FastMCP("tasks", host="0.0.0.0", port=int(os.getenv("MCP_PORT", "9000")))
 store = TaskStore()
 
-# TODO(task 9): the eight tools (@mcp.tool())
-# TODO(task 9): current_user_id(ctx), used by every tool
+
+def current_user_id(ctx: Context) -> str:
+    """Extract and validate the Bearer token from the request, returning the user_id.
+
+    Raises ToolError with ERROR[UNAUTHENTICATED] if the header is missing, malformed, or unknown.
+    """
+    request = ctx.request_context.request
+    auth = request.headers.get("authorization", "") or request.headers.get("Authorization", "")
+    if not auth.lower().startswith("bearer "):
+        raise ToolError("ERROR[UNAUTHENTICATED]: Missing or malformed Authorization header. Next step: log in and retry.")
+    token = auth[7:].strip()
+    if not token:
+        raise ToolError("ERROR[UNAUTHENTICATED]: Empty bearer token. Next step: log in and retry.")
+    user = UserStore().user_for_token(token)
+    if user is None:
+        raise ToolError("ERROR[UNAUTHENTICATED]: Unknown or revoked token. Next step: log in and retry.")
+    return user["user_id"]
+
+
+@mcp.tool()
+def add_note(title: str, body: str, ctx: Context) -> str:
+    """Add a note to the current user's private note list. Use this when the user asks to save,
+    jot down, or remember a piece of information. Each note has a short title and a body.
+
+    Args:
+        title: A short label for the note (required, max 120 characters).
+        body: The note content (max 2000 characters).
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.add_note(user_id, title, body)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def list_notes(ctx: Context) -> str:
+    """List all notes belonging to the current user. Use this when the user asks to see,
+    recall, or browse their saved notes. Returns all notes in the order they were created.
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.list_notes(user_id)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def delete_note(note_id: int, ctx: Context) -> str:
+    """Delete one of the current user's notes by its id. Use this when the user asks to
+    remove, delete, or discard a note. Call list_notes first if you need to find the id.
+
+    Args:
+        note_id: The integer id of the note to delete (from list_notes).
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.delete_note(user_id, note_id)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def add_task(title: str, ctx: Context, details: str = "") -> str:
+    """Create a new task for the current user with status 'todo'. Use this when the user asks
+    to add, create, or track a task or to-do item.
+
+    Args:
+        title: A short description of the task (required, max 120 characters).
+        details: Optional longer description or notes about the task (max 2000 characters).
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.add_task(user_id, title, details)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def list_tasks(ctx: Context, status: str = "") -> str:
+    """List the current user's tasks, optionally filtered by status. Use this when the user
+    asks to see their tasks, to-do list, or work in progress. Pass status to filter.
+
+    Args:
+        status: Filter by task status: 'todo', 'in_progress', or 'done'. Leave empty to list all.
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.list_tasks(user_id, status)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def set_task_status(task_id: int, status: str, ctx: Context) -> str:
+    """Update the status of one of the current user's tasks. Use this when the user marks a
+    task as started, done, or moves it back. The allowed transitions are:
+    todo -> in_progress, in_progress -> done, in_progress -> todo, done -> in_progress.
+    todo -> done is not allowed; move it step by step.
+
+    Args:
+        task_id: The integer id of the task to update (from list_tasks).
+        status: The new status: 'todo', 'in_progress', or 'done'.
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.set_task_status(user_id, task_id, status)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def delete_task(task_id: int, ctx: Context) -> str:
+    """Delete one of the current user's tasks by its id. Use this when the user wants to
+    remove or discard a task entirely. Call list_tasks first if you need to find the id.
+
+    Args:
+        task_id: The integer id of the task to delete (from list_tasks).
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.delete_task(user_id, task_id)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
+
+
+@mcp.tool()
+def task_summary(ctx: Context) -> str:
+    """Return a count of the current user's tasks grouped by status (todo, in_progress, done).
+    Use this when the user asks for a summary, overview, or progress report of their tasks.
+    """
+    user_id = current_user_id(ctx)
+    try:
+        result = store.summary(user_id)
+    except TaskError as exc:
+        raise ToolError(str(exc)) from exc
+    return json.dumps(result)
 
 
 if __name__ == "__main__":

@@ -155,9 +155,11 @@ async def delete_me(
 
 
 @app.post("/agent", response_model=AgentResponse)
-async def agent(req: AgentRequest, request: Request, user: dict = Depends(current_user)):
+async def agent(req: AgentRequest, request: Request, user: dict = Depends(current_user),
+                creds: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme)):
     """The agent decides: Session 1 tools, ingest_document, search_knowledge_base (cites document and section), MCP notes."""
     user_id = user["user_id"]
+    token = creds.credentials if creds else ""
     # Thread ownership: first user to use a thread owns it; others get 403
     allowed = await asyncio.to_thread(UserStore().claim_thread, req.thread_id, user_id)
     if not allowed:
@@ -167,7 +169,7 @@ async def agent(req: AgentRequest, request: Request, user: dict = Depends(curren
         request.app.state.agent.ainvoke(
             {"messages": [{"role": "user", "content": req.message}]},
             config=run_config(thread_id=req.thread_id),
-            context=Ctx(session_id=req.thread_id, user_id=user_id),
+            context=Ctx(session_id=req.thread_id, user_id=user_id, token=token),
         )
     )
     msgs = result["messages"]
