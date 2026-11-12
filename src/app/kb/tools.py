@@ -1,9 +1,8 @@
 """The two knowledge-base tools. Docstrings are prompts: they decide when the model picks the tool.
 
-TODO(task 2): search_knowledge_base is a sync function that blocks (embedding + Qdrant): make it `async def`, call kb.search
-  through asyncio.to_thread.
-TODO(task 6): the knowledge base is keyed by the chat's session id. Key it by the USER (runtime.context.user_id, add it to
-  Ctx in context.py): ingest and search must use the user's id, so every chat of a user shares one knowledge base and nobody else sees it.
+The knowledge base is keyed by the user (runtime.context.user_id): every chat of a user shares
+one knowledge base and nobody else sees it. Uploads are stored per session (file_id resolution),
+but ingestion and search use the user_id.
 """
 import asyncio
 
@@ -32,13 +31,14 @@ def build_kb_tools(kb: KnowledgeBase) -> list:
             source: the file_id from the upload message (e.g. "a1b2c3d4e5"), or a public http(s) URL to a document
         """
         session_id = runtime.context.session_id
+        user_id = runtime.context.user_id or session_id
         try:
             if source.startswith(("http://", "https://")):
                 _, path = await files.download(session_id, source)
                 filename = path.name.split("__", 1)[1]
             else:
                 path, filename = files.resolve(session_id, source.strip())
-            result, existing = await ingest_file(kb, session_id, path, filename, runtime.config)
+            result, existing = await ingest_file(kb, user_id, path, filename, runtime.config)
         except Exception as exc:  # any failure -> ERROR[CODE] text the model can explain (no stack traces)
             raise to_tool_exception(exc) from exc
         if existing:
@@ -63,17 +63,17 @@ def build_kb_tools(kb: KnowledgeBase) -> list:
             doc_name: file name from the KNOWLEDGE BASE document list. ALWAYS pass it when the user names or hints at a
                 specific document ("in the policy pdf", "according to report.docx"); leave empty to search all documents
         """
-        sid = runtime.context.session_id
+        user_id = runtime.context.user_id or runtime.context.session_id
         exact = None
         if doc_name:
-            exact = await asyncio.to_thread(kb.resolve_doc_name, sid, doc_name)
+            exact = await asyncio.to_thread(kb.resolve_doc_name, user_id, doc_name)
             if exact is None:
-                docs = await asyncio.to_thread(kb.documents, sid)
+                docs = await asyncio.to_thread(kb.documents, user_id)
                 names = ", ".join(f'"{d["filename"]}"' for d in docs) or "(none)"
                 raise ToolException(f"ERROR[UNKNOWN_DOCUMENT]: No document matches '{doc_name}'. Documents in this session: {names}. "
                                     "Next step: retry with one of these names, or without doc_name.")
         try:
-            hits = await asyncio.to_thread(kb.search, sid, query, max(1, min(k, 6)), exact)
+            hits = await asyncio.to_thread(kb.search, user_id, query, max(1, min(k, 6)), exact)
         except Exception as exc:
             raise to_tool_exception(exc) from exc
         best = max((h.relevance for h in hits), default=0.0)

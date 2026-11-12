@@ -151,18 +151,23 @@ async def delete_me(
     await asyncio.to_thread(kb.reset, user["user_id"])
 
 
-# ------------------------------------------------------------------ TODO(task 6 / 9): per-user KB and MCP token forwarding
+# ------------------------------------------------------------------ TODO(task 9): MCP token forwarding
 
 
 @app.post("/agent", response_model=AgentResponse)
 async def agent(req: AgentRequest, request: Request, user: dict = Depends(current_user)):
     """The agent decides: Session 1 tools, ingest_document, search_knowledge_base (cites document and section), MCP notes."""
+    user_id = user["user_id"]
+    # Thread ownership: first user to use a thread owns it; others get 403
+    allowed = await asyncio.to_thread(UserStore().claim_thread, req.thread_id, user_id)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="This thread belongs to another user")
     structlog.contextvars.bind_contextvars(thread_id=req.thread_id)
     result = await _guard(
         request.app.state.agent.ainvoke(
             {"messages": [{"role": "user", "content": req.message}]},
             config=run_config(thread_id=req.thread_id),
-            context=Ctx(session_id=req.thread_id),
+            context=Ctx(session_id=req.thread_id, user_id=user_id),
         )
     )
     msgs = result["messages"]
@@ -178,6 +183,11 @@ async def agent(req: AgentRequest, request: Request, user: dict = Depends(curren
 async def upload(request: Request, file: UploadFile = File(...), session_id: str = Form(...),
                  user: dict = Depends(current_user)):
     """Store a file for this session. It is NOT indexed yet: the agent calls ingest_document(file_id)."""
+    user_id = user["user_id"]
+    # Thread ownership: uploading to another user's thread is forbidden
+    allowed = await asyncio.to_thread(UserStore().claim_thread, session_id, user_id)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="This thread belongs to another user")
     data = await file.read(files.MAX_BYTES + 1)
     try:
         file_id, path = files.save_upload(session_id, file.filename or "file", data)
@@ -189,19 +199,16 @@ async def upload(request: Request, file: UploadFile = File(...), session_id: str
 
 @app.get("/kb/{session_id}", response_model=KBResponse)
 async def kb_state(session_id: str, request: Request, user: dict = Depends(current_user)):
-    """What this session's knowledge base holds, and exactly what the agent is told about it."""
+    """What this user's knowledge base holds, and exactly what the agent is told about it."""
+    user_id = user["user_id"]
     kb: KnowledgeBase = request.app.state.kb
-    try:
-        files.safe_session(session_id)
-    except DocError as exc:
-        raise HTTPException(status_code=422, detail=exc.message) from exc
-    prof = kb.get_profile(session_id) or {"overview": None, "keywords": []}
-    return KBResponse(**prof, documents=kb.documents(session_id), prompt_block=kb.prompt_block(session_id))
+    prof = kb.get_profile(user_id) or {"overview": None, "keywords": []}
+    return KBResponse(**prof, documents=kb.documents(user_id), prompt_block=kb.prompt_block(user_id))
 
 
 @app.delete("/kb/{session_id}")
 async def kb_reset(session_id: str, request: Request, user: dict = Depends(current_user)):
-    request.app.state.kb.reset(files.safe_session(session_id))
+    request.app.state.kb.reset(user["user_id"])
     return {"status": "cleared"}
 
 
