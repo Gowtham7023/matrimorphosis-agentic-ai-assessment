@@ -24,6 +24,8 @@ from app.telemetry import log
 _meter = metrics.get_meter("agent")
 _KBSTATS_CALLS = _meter.create_counter("kbstats.calls", unit="1", description="kb_stats tool calls")
 _OUTLINE_CALLS = _meter.create_counter("outline.calls", unit="1", description="document_outline tool calls")
+_DELETE_CALLS = _meter.create_counter("delete.calls", unit="1", description="delete_document tool calls")
+_UPDATE_CALLS = _meter.create_counter("update.calls", unit="1", description="update_document tool calls")
 
 
 def build_custom_tools(kb: KnowledgeBase) -> list:
@@ -123,11 +125,16 @@ def build_custom_tools(kb: KnowledgeBase) -> list:
         Args:
             doc_name: the file name of the document to delete (from the KNOWLEDGE BASE list)
         """
+        t0 = time.perf_counter()
         user_id = runtime.context.user_id or runtime.context.session_id
         exact = await asyncio.to_thread(kb.resolve_doc_name, user_id, doc_name)
         if exact is None:
             docs = await asyncio.to_thread(kb.documents, user_id)
             names = ", ".join(f'"{d["filename"]}"' for d in docs) or "(none)"
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _DELETE_CALLS.add(1, {"status": "error"})
+            log.info("delete_document_done", tool="delete_document", status="error",
+                     duration_ms=duration_ms)
             raise ToolException(
                 f"ERROR[UNKNOWN_DOCUMENT]: No document matches '{doc_name}'. "
                 f"Documents in this knowledge base: {names}. "
@@ -136,12 +143,20 @@ def build_custom_tools(kb: KnowledgeBase) -> list:
         docs = await asyncio.to_thread(kb.documents, user_id)
         doc = next((d for d in docs if d["filename"] == exact), None)
         if doc is None:
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _DELETE_CALLS.add(1, {"status": "error"})
+            log.info("delete_document_done", tool="delete_document", status="error",
+                     duration_ms=duration_ms)
             raise ToolException(
                 f"ERROR[UNKNOWN_DOCUMENT]: Document '{exact}' not found. "
                 "Next step: use a name from the KNOWLEDGE BASE list."
             )
         await asyncio.to_thread(kb.delete_document, user_id, doc["doc_id"])
         remaining = await asyncio.to_thread(kb.documents, user_id)
+        duration_ms = round((time.perf_counter() - t0) * 1000)
+        _DELETE_CALLS.add(1, {"status": "ok"})
+        log.info("delete_document_done", tool="delete_document", status="ok",
+                 duration_ms=duration_ms, remaining=len(remaining))
         return f"Deleted '{exact}'. {len(remaining)} documents left."
 
     @tool
@@ -154,12 +169,17 @@ def build_custom_tools(kb: KnowledgeBase) -> list:
             doc_name: the file name of the document to replace (from the KNOWLEDGE BASE list)
             source: the file_id of the newly uploaded replacement file
         """
+        t0 = time.perf_counter()
         user_id = runtime.context.user_id or runtime.context.session_id
         session_id = runtime.context.session_id
         exact = await asyncio.to_thread(kb.resolve_doc_name, user_id, doc_name)
         if exact is None:
             docs = await asyncio.to_thread(kb.documents, user_id)
             names = ", ".join(f'"{d["filename"]}"' for d in docs) or "(none)"
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _UPDATE_CALLS.add(1, {"status": "error"})
+            log.info("update_document_done", tool="update_document", status="error",
+                     duration_ms=duration_ms)
             raise ToolException(
                 f"ERROR[UNKNOWN_DOCUMENT]: No document matches '{doc_name}'. "
                 f"Documents in this knowledge base: {names}. "
@@ -169,6 +189,10 @@ def build_custom_tools(kb: KnowledgeBase) -> list:
         docs = await asyncio.to_thread(kb.documents, user_id)
         old_doc = next((d for d in docs if d["filename"] == exact), None)
         if old_doc is None:
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _UPDATE_CALLS.add(1, {"status": "error"})
+            log.info("update_document_done", tool="update_document", status="error",
+                     duration_ms=duration_ms)
             raise ToolException(
                 f"ERROR[UNKNOWN_DOCUMENT]: Document '{exact}' not found. "
                 "Next step: use a name from the KNOWLEDGE BASE list."
@@ -177,16 +201,33 @@ def build_custom_tools(kb: KnowledgeBase) -> list:
         try:
             path, _ = files.resolve(session_id, source.strip())
         except Exception as exc:
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _UPDATE_CALLS.add(1, {"status": "error"})
+            log.info("update_document_done", tool="update_document", status="error",
+                     duration_ms=duration_ms)
             raise to_tool_exception(exc) from exc
         # Ingest the new version under the OLD file name
         try:
             result, existing = await ingest_file(kb, user_id, path, exact, runtime.config)
         except Exception as exc:
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _UPDATE_CALLS.add(1, {"status": "error"})
+            log.info("update_document_done", tool="update_document", status="error",
+                     duration_ms=duration_ms)
             raise to_tool_exception(exc) from exc
         if existing:
+            duration_ms = round((time.perf_counter() - t0) * 1000)
+            _UPDATE_CALLS.add(1, {"status": "ok"})
+            log.info("update_document_done", tool="update_document", status="ok",
+                     duration_ms=duration_ms, changed=False)
             return f"'{exact}' is already up to date."
         # Only after successful ingest, delete the old version
         await asyncio.to_thread(kb.delete_document, user_id, old_doc["doc_id"])
+        duration_ms = round((time.perf_counter() - t0) * 1000)
+        _UPDATE_CALLS.add(1, {"status": "ok"})
+        log.info("update_document_done", tool="update_document", status="ok",
+                 duration_ms=duration_ms, changed=True,
+                 sections=len(result.sections), chunks=result.n_chunks)
         return f"Updated '{exact}': {len(result.sections)} sections, {result.n_chunks} chunks."
 
     for t in (kb_stats, document_outline, delete_document, update_document):
