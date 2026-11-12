@@ -1,12 +1,15 @@
+import asyncio
 import time
 import uuid
 from contextlib import asynccontextmanager
 
 import structlog
-from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.httpx import HTTPXClientInstrumentor
+from pydantic import BaseModel
 
 from app.telemetry import (  # first: providers must exist before LangChain runs
     RUN_STEPS, HTTP_DURATION, HTTP_REQUESTS, configure_logging, log, run_config, setup_telemetry,
@@ -26,6 +29,7 @@ from app.kb.store import KnowledgeBase
 from app.persistence import open_checkpointer
 from app.schemas import AgentRequest, AgentResponse, KBResponse, UploadResponse
 from app.tools_s1 import CHARTS_DIR
+from app.users import InvalidCredentials, UserStore, UsernameTaken
 
 
 @asynccontextmanager
@@ -69,15 +73,89 @@ async def observe(request: Request, call_next):
                      duration_ms=round(elapsed * 1000))
 
 
-# TODO(task 5): accounts. See users.py for the contract: POST /users, POST /login, GET /me, POST /logout, DELETE /users/me, and a
-#   FastAPI dependency that turns `Authorization: Bearer <token>` into the current user (401 otherwise), used by /agent, /upload and /kb.
-# TODO(task 6): one knowledge base per user. /agent passes context=Ctx(session_id=..., user_id=...); a chat thread belongs to the first
-#   user who uses it (claim_thread; 403 for anybody else).
-# TODO(task 9): /agent also puts the bearer token into Ctx (token=...), so the MCP calls can run as that user.
+# ------------------------------------------------------------------ auth helpers
+
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+class _RegisterBody(BaseModel):
+    username: str
+    password: str
+
+
+class _LoginBody(BaseModel):
+    username: str
+    password: str
+
+
+async def current_user(
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+) -> dict:
+    """FastAPI dependency: validates Bearer token and returns {user_id, username} or raises 401."""
+    if creds is None or creds.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Missing or malformed Authorization header")
+    user = await asyncio.to_thread(UserStore().user_for_token, creds.credentials)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid or revoked token")
+    return user
+
+
+# ------------------------------------------------------------------ account endpoints
+
+@app.post("/users", status_code=201)
+async def register(body: _RegisterBody):
+    """Register a new user. 201 on success, 409 on duplicate username, 422 on invalid input."""
+    try:
+        result = await asyncio.to_thread(UserStore().create, body.username, body.password)
+    except InvalidCredentials as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except UsernameTaken as exc:
+        raise HTTPException(status_code=409, detail=f"Username '{body.username}' is already taken") from exc
+    return result
+
+
+@app.post("/login")
+async def login(body: _LoginBody):
+    """Login with username and password. Returns {token, user_id} or 401."""
+    result = await asyncio.to_thread(UserStore().login, body.username, body.password)
+    if result is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return result
+
+
+@app.get("/me")
+async def me(user: dict = Depends(current_user)):
+    """Return the current authenticated user's info."""
+    return user
+
+
+@app.post("/logout", status_code=204)
+async def logout(
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    user: dict = Depends(current_user),
+):
+    """Revoke the current bearer token."""
+    await asyncio.to_thread(UserStore().revoke, creds.credentials)
+
+
+@app.delete("/users/me", status_code=204)
+async def delete_me(
+    request: Request,
+    creds: HTTPAuthorizationCredentials | None = Depends(_bearer_scheme),
+    user: dict = Depends(current_user),
+):
+    """Delete the authenticated user's account, tokens, and knowledge base."""
+    store = UserStore()
+    kb: KnowledgeBase = request.app.state.kb
+    await asyncio.to_thread(store.delete_user, user["user_id"])
+    await asyncio.to_thread(kb.reset, user["user_id"])
+
+
+# ------------------------------------------------------------------ TODO(task 6 / 9): per-user KB and MCP token forwarding
 
 
 @app.post("/agent", response_model=AgentResponse)
-async def agent(req: AgentRequest, request: Request):
+async def agent(req: AgentRequest, request: Request, user: dict = Depends(current_user)):
     """The agent decides: Session 1 tools, ingest_document, search_knowledge_base (cites document and section), MCP notes."""
     structlog.contextvars.bind_contextvars(thread_id=req.thread_id)
     result = await _guard(
@@ -97,7 +175,8 @@ async def agent(req: AgentRequest, request: Request):
 
 
 @app.post("/upload", response_model=UploadResponse)
-async def upload(request: Request, file: UploadFile = File(...), session_id: str = Form(...)):
+async def upload(request: Request, file: UploadFile = File(...), session_id: str = Form(...),
+                 user: dict = Depends(current_user)):
     """Store a file for this session. It is NOT indexed yet: the agent calls ingest_document(file_id)."""
     data = await file.read(files.MAX_BYTES + 1)
     try:
@@ -109,7 +188,7 @@ async def upload(request: Request, file: UploadFile = File(...), session_id: str
 
 
 @app.get("/kb/{session_id}", response_model=KBResponse)
-async def kb_state(session_id: str, request: Request):
+async def kb_state(session_id: str, request: Request, user: dict = Depends(current_user)):
     """What this session's knowledge base holds, and exactly what the agent is told about it."""
     kb: KnowledgeBase = request.app.state.kb
     try:
@@ -121,7 +200,7 @@ async def kb_state(session_id: str, request: Request):
 
 
 @app.delete("/kb/{session_id}")
-async def kb_reset(session_id: str, request: Request):
+async def kb_reset(session_id: str, request: Request, user: dict = Depends(current_user)):
     request.app.state.kb.reset(files.safe_session(session_id))
     return {"status": "cleared"}
 
